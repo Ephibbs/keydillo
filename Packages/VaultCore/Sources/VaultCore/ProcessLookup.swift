@@ -128,6 +128,9 @@ public enum ProcessLookup {
       if p.agent == nil, agentNames.contains(where: { n == $0 || n.hasPrefix($0 + "-") || n.hasPrefix($0 + ".") }) { p.agent = name(of: cur); p.agentPid = cur; p.agentStart = startTime(of: cur) }
       // Claude Code's native installer names its binary after the version (…/claude/versions/2.1.319).
       if p.agent == nil, path(of: cur).contains("/claude/versions/") { p.agent = "claude"; p.agentPid = cur; p.agentStart = startTime(of: cur) }
+      if p.agent == nil, isPiProcess(name: n, args: (n == "node" || n == "bun") ? arguments(of: cur) : []) {
+        p.agent = "pi"; p.agentPid = cur; p.agentStart = startTime(of: cur)
+      }
       let parent = parentPid(of: cur)
       if parent <= 1 || parent == cur { break }
       cur = parent
@@ -154,6 +157,16 @@ public enum ProcessLookup {
       p.rootPid = sid; p.rootStart = startTime(of: sid); p.rootPath = path(of: sid)
     }
     return p
+  }
+
+  /// Identifies Pi when run directly or under node/bun, without substring-matching "pi" against unrelated names like pip.
+  public static func isPiProcess(name: String, args: [String]) -> Bool {
+    let lower = name.lowercased()
+    if lower == "pi" { return true }
+    guard lower == "node" || lower == "bun" else { return false }
+    if args.first == "pi" { return true }
+    guard let script = args.dropFirst().first(where: { !$0.isEmpty && !$0.hasPrefix("-") }) else { return false }
+    return (script as NSString).lastPathComponent == "pi" || script.contains("pi-coding-agent")
   }
 
   public static func path(of pid: Int32) -> String {

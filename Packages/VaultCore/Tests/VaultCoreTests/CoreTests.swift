@@ -629,6 +629,19 @@ final class CallerNameTests: XCTestCase {
     XCTAssertNil(ProcessLookup.verifiedTeam("codex"))
     XCTAssertEqual(ClientProcess(pid: 1, name: "keydillo", agent: "codex", agentPid: 2).friendlyName, "codex (unverified)")
   }
+
+  func testPiProcessDetection() {
+    XCTAssertTrue(ProcessLookup.isPiProcess(name: "pi", args: []))
+    XCTAssertTrue(ProcessLookup.isPiProcess(name: "node", args: ["pi", "", ""]))
+    XCTAssertTrue(ProcessLookup.isPiProcess(name: "node", args: ["/opt/homebrew/bin/node", "/Users/x/.local/bin/pi"]))
+    XCTAssertTrue(ProcessLookup.isPiProcess(name: "node", args: ["node", "--no-warnings", "/Users/x/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"]))
+    XCTAssertTrue(ProcessLookup.isPiProcess(name: "bun", args: ["bun", "/Users/x/node_modules/@mariozechner/pi-coding-agent/dist/cli.js"]))
+    XCTAssertFalse(ProcessLookup.isPiProcess(name: "node", args: ["node", "server.js"]))
+    XCTAssertFalse(ProcessLookup.isPiProcess(name: "node", args: ["node", "app.js", "pi"]))
+    XCTAssertFalse(ProcessLookup.isPiProcess(name: "pip", args: ["pip", "install", "requests"]))
+    XCTAssertEqual(ClientProcess(pid: 1, name: "pip").friendlyName, "pip")
+    XCTAssertEqual(ClientProcess(pid: 1, name: "python3", agent: "pi", agentPid: 2).friendlyName, "pi (unverified)")
+  }
 }
 
 final class MCPTests: XCTestCase {
