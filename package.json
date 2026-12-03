@@ -1,0 +1,19 @@
+{
+  "name": "keydillo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Let Pi use your API keys without seeing them. Adds keydillo's skill, MCP tools, and command checks. Needs the free keydillo Mac app.",
+  "license": "MIT",
+  "repository": "https://github.com/Ephibbs/keydillo",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./pi/keydillo.js"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

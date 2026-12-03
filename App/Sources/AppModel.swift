@@ -882,8 +882,9 @@ final class AppModel {
 
   func noteAgent(_ who: String) {
     let w = who.lowercased()
-    guard let name = [("cursor", "Cursor"), ("codex", "Codex"), ("windsurf", "Windsurf"), ("gemini", "Gemini CLI"), ("opencode", "OpenCode"),
-                      ("aider", "Aider"), ("goose", "Goose")].first(where: { w.contains($0.0) })?.1 else { return }
+    let name = w == "pi" ? "Pi" : [("cursor", "Cursor"), ("codex", "Codex"), ("windsurf", "Windsurf"), ("gemini", "Gemini CLI"), ("opencode", "OpenCode"),
+                      ("aider", "Aider"), ("goose", "Goose")].first(where: { w.contains($0.0) })?.1
+    guard let name else { return }
     agentsSeen[name] = Date()
     UserDefaults.standard.set(agentsSeen, forKey: "agentsSeen")
   }

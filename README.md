@@ -65,6 +65,12 @@ Or [download the zip](https://github.com/Ephibbs/keydillo/releases/latest) (sign
 /plugin install keydillo@keydillo
 ```
 
+**Pi package**:
+
+```
+pi install git:github.com/Ephibbs/keydillo
+```
+
 **Skill only**, for other coding agents: `npx skills add Ephibbs/keydillo`. This adds the instructions but not the check before commands, so prefer Connect for Claude Code, Cursor and Codex.
 
 **Build from source** (macOS 15+, Xcode 16, [XcodeGen](https://github.com/yonaskolb/XcodeGen), an Apple Developer account):
