@@ -172,9 +172,9 @@ enum Runner {
     try? fm.removeItem(at: support.appendingPathComponent("ca.key"))   // older builds kept one long-lived CA
     try? fm.removeItem(at: support.appendingPathComponent("bundle.pem"))
     let names = (hosts.isEmpty ? ["invalid"] : hosts).map { "permitted;DNS:\($0)" }.joined(separator: ",")
-    let (s1, _) = sh(["/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", caKey.path])
+    let (s1, _) = sh(["/usr/bin/openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", caKey.path])
     chmod(caKey.path, 0o600)
-    let (s2, _) = sh(["/usr/bin/openssl", "req", "-x509", "-new", "-key", caKey.path, "-sha256", "-days", "30",
+    let (s2, _) = sh(["/usr/bin/openssl", "req", "-x509", "-new", "-key", caKey.path, "-sha384", "-days", "30",
                       "-subj", "/CN=keydillo run \(getpid()) (this command only)", "-out", caPem.path,
                       "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                       "-addext", "nameConstraints=critical,\(names)", "-addext", "subjectKeyIdentifier=hash"])
@@ -207,10 +207,10 @@ enum Runner {
     let p12 = dir.appendingPathComponent("leaf.p12").path
     try "subjectAltName=DNS:\(host)\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n".write(toFile: ext, atomically: true, encoding: .utf8)
     let steps: [[String]] = [
-      ["/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key],
+      ["/usr/bin/openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", key],
       ["/usr/bin/openssl", "req", "-new", "-key", key, "-subj", "/CN=\(host)", "-out", csr],
       ["/usr/bin/openssl", "x509", "-req", "-in", csr, "-CA", caPem.path, "-CAkey", caKey.path, "-CAcreateserial",
-       "-days", "30", "-sha256", "-extfile", ext, "-out", pem],
+       "-days", "30", "-sha384", "-extfile", ext, "-out", pem],
       ["/usr/bin/openssl", "pkcs12", "-export", "-inkey", key, "-in", pem, "-out", p12, "-passout", "pass:keydillo"],
     ]
     for s in steps where sh(s).0 != 0 { throw VaultError.invalidConfig("couldn't create a certificate for \(host)") }
