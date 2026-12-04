@@ -35,6 +35,21 @@ export default function (pi) {
     });
   }
 
+  // Like the Claude Code plugin's SessionStart hook: when the Mac app is missing, tell the agent where to get it.
+  // keydillo-cli prints nothing when the app is installed.
+  let missingAppNote = "";
+  pi.on("session_start", async (_event, ctx) => {
+    const result = await runHook(["--check-installed"], {}, ctx.signal);
+    missingAppNote = result?.status === 0 ? result.stdout.trim() : "";
+  });
+
+  pi.on("before_agent_start", async (event) => {
+    const guidelines = event.systemPromptOptions?.promptGuidelines;
+    if (missingAppNote && Array.isArray(guidelines) && !guidelines.includes(missingAppNote)) {
+      guidelines.push(missingAppNote);
+    }
+  });
+
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash") return;
     const command = typeof event.input?.command === "string" ? event.input.command : "";
