@@ -177,7 +177,7 @@ enum Runner {
     let (s2, _) = sh(["/usr/bin/openssl", "req", "-x509", "-new", "-key", caKey.path, "-sha256", "-days", "30",
                       "-subj", "/CN=keydillo run \(getpid()) (this command only)", "-out", caPem.path,
                       "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                      "-addext", "nameConstraints=critical,\(names)"])
+                      "-addext", "nameConstraints=critical,\(names)", "-addext", "subjectKeyIdentifier=hash"])
     guard s1 == 0, s2 == 0 else { throw VaultError.invalidConfig("couldn't create the keydillo run certificate (openssl failed)") }
     try? fm.removeItem(at: support.appendingPathComponent("roots.pem"))   // older builds kept a shared, writable copy
     if !fm.fileExists(atPath: roots.path) {
@@ -205,7 +205,7 @@ enum Runner {
     let key = dir.appendingPathComponent("leaf.key").path, csr = dir.appendingPathComponent("leaf.csr").path
     let pem = dir.appendingPathComponent("leaf.pem").path, ext = dir.appendingPathComponent("ext.cnf").path
     let p12 = dir.appendingPathComponent("leaf.p12").path
-    try "subjectAltName=DNS:\(host)\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n".write(toFile: ext, atomically: true, encoding: .utf8)
+    try "subjectAltName=DNS:\(host)\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n".write(toFile: ext, atomically: true, encoding: .utf8)
     let steps: [[String]] = [
       ["/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key],
       ["/usr/bin/openssl", "req", "-new", "-key", key, "-subj", "/CN=\(host)", "-out", csr],
