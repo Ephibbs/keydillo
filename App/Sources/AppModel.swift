@@ -241,9 +241,11 @@ final class AppModel {
   // MARK: Trusted apps
 
   /// Kept in the private Keychain group like the other access settings, so no other program can change it.
-  struct TrustSettings: Codable { var agents: [String]; var perApp: Bool? }
+  struct TrustSettings: Codable { var agents: [String]; var perApp: Bool?; var all: Bool? }
   /// "Once per app": the first request from a verified AI app asks one Touch ID that trusts that app.
   private(set) var askOncePerApp = false { didSet { Self.perAppBox.value = askOncePerApp ? ["on"] : [] } }
+  /// "Approve all": every app keydillo can verify was trusted with one Touch ID when the user chose this mode.
+  private(set) var approveAll = false
   /// AI apps (by verified name, e.g. "Claude Code") that use keys without asking. Only apps whose code signature
   /// keydillo checks can be listed, so a program can't get in by naming itself "claude".
   private(set) var trustedAgents: [String] = [] { didSet { Self.trustedBox.value = trustedAgents } }
@@ -262,6 +264,7 @@ final class AppModel {
     if let d = keychain.setting("trustedApps"), !d.isEmpty, let s = try? JSONDecoder().decode(TrustSettings.self, from: d) {
       trustedAgents = s.agents.filter { Self.trustableAgents.contains($0) }
       askOncePerApp = s.perApp ?? !trustedAgents.isEmpty
+      approveAll = (s.all ?? false) && !trustedAgents.isEmpty
     }
     keychain.requirePresence = !neverAsk
   }
@@ -281,7 +284,7 @@ final class AppModel {
       guard let ctx else { return nil }
       do {
         if !neverAsk { for svc in services { try keychain.relock(service: svc, presence: false, context: ctx) } }
-        try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: next, perApp: true)))
+        try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: next, perApp: true, all: approveAll)))
       } catch {
         if !neverAsk { for svc in services { _ = try? keychain.relock(service: svc, presence: true, context: ctx) } }
         return "Couldn't change how your keys are stored, so nothing changed (\(error.localizedDescription))."
@@ -295,7 +298,7 @@ final class AppModel {
       }
     }
     trustedAgents = next
-    if on { askOncePerApp = true }
+    if on { askOncePerApp = true } else { approveAll = false }
     keychain.requirePresence = !neverAsk
     events.insert(ActivityEvent(date: Date(), service: "Touch ID", method: "", path: "", process: "you", pid: getpid(), outcome: .sent, status: 0,
                                 note: on ? "trusted \(agent): it uses keys without asking" : "stopped trusting \(agent)"), at: 0)
@@ -304,27 +307,48 @@ final class AppModel {
   }
 
   /// The Settings menu's choice. "Once per app" is the per-session default plus trusting each verified AI app once.
+  /// "Approve all" trusts every verified AI app at once, with the Touch ID that turns it on.
   enum AskMode: String, CaseIterable, Identifiable {
-    case everyTime, perSession, perApp, perProject
+    case everyTime, perSession, perApp, approveAll, perProject
     var id: String { rawValue }
     var label: String {
       switch self {
       case .everyTime: return "Every time"
       case .perSession: return "Once per session"
       case .perApp: return "Once per app"
+      case .approveAll: return "Approve all"
       case .perProject: return "Once per project"
       }
     }
     var access: ProjectAccess { self == .everyTime ? .everyTime : self == .perProject ? .always : .perKey }
   }
   var askMode: AskMode {
+    if approveAll { return .approveAll }
     if askOncePerApp { return .perApp }
     switch projectAccessDefault { case .everyTime: return .everyTime; case .perKey: return .perSession; case .always: return .perProject }
   }
 
-  /// Turning on "Once per app" takes Touch ID; leaving it stops trusting every app.
+  /// Turning on "Once per app" or "Approve all" takes Touch ID; leaving both stops trusting every app.
+  /// Going from "Approve all" to "Once per app" keeps the apps trusted so far.
   func setAskMode(_ m: AskMode) async -> String? {
     if m == askMode { return nil }
+    if m == .approveAll {
+      guard servicesLoaded else { return "Unlock your Mac first." }
+      guard let ctx = await authenticate("let \(Self.trustableAgents.joined(separator: " and ")) use your keys without asking (new keys, new sites and showing a key still ask)") else { return nil }
+      for a in Self.trustableAgents where !trustedAgents.contains(a) { if let err = await setTrusted(a, true, context: ctx) { return err } }
+      do { try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: trustedAgents, perApp: true, all: true))) }
+      catch { return "Couldn't save that (\(error.localizedDescription))." }
+      askOncePerApp = true
+      approveAll = true
+      if projectAccessDefault != .perKey { projectAccessDefault = .perKey; try? saveAccessSettings(); refreshSnapshot() }
+      return nil
+    }
+    if approveAll && m == .perApp {
+      do { try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: trustedAgents, perApp: true, all: false))) }
+      catch { return "Couldn't save that (\(error.localizedDescription))." }
+      approveAll = false
+      return nil
+    }
     if m == .perApp {
       guard servicesLoaded else { return "Unlock your Mac first." }
       guard await authenticate("trust each AI app after one Touch ID") != nil else { return nil }
@@ -340,6 +364,7 @@ final class AppModel {
       do { try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: [], perApp: false))) }
       catch { return "Couldn't save that (\(error.localizedDescription))." }
       askOncePerApp = false
+      approveAll = false
     }
     if m.access != projectAccessDefault { _ = await setDefaultAccess(m.access) }
     return nil
