@@ -30,7 +30,7 @@ struct SettingsView: View {
         .labelsHidden().fixedSize().disabled(askWorking)
         Text(askNote).font(.system(size: 12)).foregroundStyle(model.askMode == .perProject ? Theme.danger : Theme.secondary)
           .fixedSize(horizontal: false, vertical: true)
-        if model.askMode == .perApp && !model.trustedAgents.isEmpty {
+        if (model.askMode == .perApp || model.askMode == .approveAll) && !model.trustedAgents.isEmpty {
           ForEach(model.trustedAgents, id: \.self) { agent in
             HStack(spacing: 10) {
               Text(agent).font(.system(size: 13))
@@ -101,6 +101,7 @@ struct SettingsView: View {
     switch model.askMode {
     case .everyTime, .perSession: return "Projects can change this on their page."
     case .perApp: return "Claude Code and Cursor ask once, then use your keys without asking, even while your Mac is locked. New keys, new sites and showing a key still ask. Other programs ask once per session."
+    case .approveAll: return "Claude Code and Cursor use your keys without asking, even while your Mac is locked. New keys, new sites and showing a key still ask. Other programs ask once per session."
     case .perProject: return "Any program in a project's folder can use its keys until keydillo quits, even while your Mac is locked."
     }
   }
