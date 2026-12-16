@@ -55,7 +55,8 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
     return ProcessLookup.startTime(of: s.pid) == s.start
   }
 
-  /// True when the agent's code signature matches its maker (set by `describe`): Claude Code by Anthropic, Cursor by Anysphere.
+  /// True when the agent's code signature matches its maker (set by `describe`): Claude Code by Anthropic, Cursor by Anysphere,
+  /// Codex by OpenAI.
   /// False when it was started in a mode that runs other code, such as `ELECTRON_RUN_AS_NODE=1`.
   public var agentVerified = false
 
@@ -237,21 +238,34 @@ import Security
 public extension ProcessLookup {
   /// Anthropic's Apple team ID, which signs Claude Code.
   static let anthropicTeam = "Q6L2SF6YDW"
-  /// Apple developer teams that sign each agent we name without "(unverified)".
-  static let agentTeams: [(prefix: String, team: String, name: String)] = [
-    ("claude", anthropicTeam, "Claude Code"),
-    ("cursor", "VDXQ22DGB9", "Cursor"),   // Anysphere, Inc.
+  /// OpenAI's Apple team ID ("Developer ID Application: OpenAI OpCo, LLC"), which signs the Codex CLI.
+  static let openAITeam = "2DC432GLL2"
+  /// Apple developer teams that sign each agent we name without "(unverified)". `exact`: only an executable with exactly
+  /// this file name matches. Codex needs it: the Codex CLI binary is named `codex` (npm's
+  /// …/vendor/<target>/bin/codex, ChatGPT's CodexCLI.app/Contents/MacOS/codex), but OpenAI signs other binaries too,
+  /// such as `codex-code-mode-host`, which runs JavaScript it is sent, and the Codex desktop app is Electron ("Codex").
+  /// npm's `codex` command is a node script that starts the native binary; that node process is never matched.
+  static let agentTeams: [(prefix: String, team: String, name: String, exact: Bool)] = [
+    ("claude", anthropicTeam, "Claude Code", false),
+    ("cursor", "VDXQ22DGB9", "Cursor", false),   // Anysphere, Inc.
+    ("codex", openAITeam, "Codex", true),
   ]
-  static func verifiedTeam(_ agent: String?) -> String? {
-    guard let a = agent?.lowercased() else { return nil }
-    return agentTeams.first { a.hasPrefix($0.prefix) }?.team
+  static func agentTeam(_ agent: String?) -> (prefix: String, team: String, name: String, exact: Bool)? {
+    guard let agent else { return nil }
+    let a = agent.lowercased()
+    return agentTeams.first { $0.exact ? agent == $0.prefix : a.hasPrefix($0.prefix) }
   }
+  static func verifiedTeam(_ agent: String?) -> String? { agentTeam(agent)?.team }
   /// Switches that make an agent's signed binary run code its maker didn't ship. Claude Code is a Bun executable:
   /// `BUN_OPTIONS="--preload x.js" claude` runs x.js. Cursor is Electron: `ELECTRON_RUN_AS_NODE=1 Cursor x.js`,
   /// `NODE_OPTIONS="--require x.js"` and `--inspect` do the same. The signature still checks out, so these are refused.
   static let otherCodeSwitches: [String: (env: [String], args: [String])] = [
     "Claude Code": (env: ["BUN_OPTIONS", "BUN_BE_BUN", "BUN_INSPECT", "BUN_INSPECT_CONNECT_TO"], args: []),
     "Cursor": (env: ["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"], args: ["--inspect", "--remote-debugging"]),
+    // Codex is a native Rust binary: no embedded script runtime, preload or inspector switch to turn off. It runs
+    // commands for its model, as every agent here does; code-mode JavaScript runs in `codex-code-mode-host`,
+    // which is never verified (see `agentTeams`).
+    "Codex": (env: [], args: []),
   ]
 
   /// True when the agent process was started with a switch from `otherCodeSwitches`, or its command line can't be
@@ -264,10 +278,12 @@ public extension ProcessLookup {
 
   /// Names of the AI apps keydillo can verify by code signature.
   public static var verifiedAgentNames: [String] { agentTeams.map(\.name) }
-  public static func verifiedName(_ agent: String?) -> String? {
-    guard let a = agent?.lowercased() else { return nil }
-    return agentTeams.first { a.hasPrefix($0.prefix) }?.name
+  /// "Claude Code, Cursor and Codex", for prompts and settings text.
+  static var verifiedAgentList: String { joinedList(verifiedAgentNames) }
+  static func joinedList(_ names: [String]) -> String {
+    names.count < 2 ? names.joined() : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
   }
+  public static func verifiedName(_ agent: String?) -> String? { agentTeam(agent)?.name }
 
   /// The command line of `pid`.
   static func arguments(of pid: Int32) -> [String] { commandLine(of: pid).args }

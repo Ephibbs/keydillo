@@ -626,8 +626,59 @@ final class CallerNameTests: XCTestCase {
     cursor.agentVerified = true
     XCTAssertEqual(cursor.friendlyName, "Cursor")
     XCTAssertEqual(ProcessLookup.verifiedTeam("Cursor"), "VDXQ22DGB9")
-    XCTAssertNil(ProcessLookup.verifiedTeam("codex"))
-    XCTAssertEqual(ClientProcess(pid: 1, name: "keydillo", agent: "codex", agentPid: 2).friendlyName, "codex (unverified)")
+  }
+
+  func testCodexIsNamedOnlyWhenItsSignatureChecksOut() {
+    var codex = ClientProcess(pid: 1, name: "keydillo", agent: "codex", agentPid: 2)
+    XCTAssertEqual(codex.friendlyName, "codex (unverified)")
+    codex.agentVerified = true
+    XCTAssertEqual(codex.friendlyName, "Codex")
+    XCTAssertEqual(ProcessLookup.verifiedTeam("codex"), "2DC432GLL2")
+    XCTAssertEqual(ProcessLookup.verifiedName("codex"), "Codex")
+    // Only the CLI binary itself: not OpenAI's code-mode host (runs JavaScript it's sent), the Electron desktop app,
+    // or npm's node wrapper.
+    XCTAssertNil(ProcessLookup.verifiedTeam("codex-code-mode-host"))
+    XCTAssertNil(ProcessLookup.verifiedTeam("Codex"))
+    XCTAssertNil(ProcessLookup.verifiedTeam("codex.js"))
+    XCTAssertNil(ProcessLookup.verifiedTeam("node"))
+    // Codex has an entry, so a readable command line can verify it (no entry means never verified).
+    XCTAssertFalse(ProcessLookup.runsOtherCode(agent: "Codex", args: ["codex", "exec", "hi"], env: ["PATH": "/usr/bin"]))
+    XCTAssertTrue(ProcessLookup.runsOtherCode(agent: "Codex", args: [], env: [:]))
+    XCTAssertEqual(ProcessLookup.verifiedAgentNames, ["Claude Code", "Cursor", "Codex"])
+    XCTAssertEqual(ProcessLookup.verifiedAgentList, "Claude Code, Cursor and Codex")
+    XCTAssertEqual(ProcessLookup.joinedList(["Claude Code", "Cursor"]), "Claude Code and Cursor")
+  }
+
+  func testCodexAncestorIsTheNativeBinary() throws {
+    // A real `codex` executable as an ancestor is found as the agent (by its file name), so the whole Codex tree
+    // shares its session. Uses a copy of /bin/bash named codex; unsigned by OpenAI, so it stays unverified.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kd-codex-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fake = dir.appendingPathComponent("codex")
+    try FileManager.default.copyItem(atPath: "/bin/bash", toPath: fake.path)
+    // A copied system binary is killed at launch until it's re-signed (ad hoc).
+    let sign = Process()
+    sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    sign.arguments = ["-s", "-", "-f", fake.path]
+    sign.standardError = FileHandle.nullDevice
+    try sign.run(); sign.waitUntilExit()
+    let p = Process()
+    p.executableURL = fake
+    p.arguments = ["-c", "/bin/sleep 5; true"]   // `; true` keeps bash from exec-ing sleep in place
+    try p.run()
+    defer { p.terminate() }
+    var child: Int32 = 0
+    for _ in 0..<50 where child == 0 {
+      child = ProcessLookup.allPids().first { ProcessLookup.parentPid(of: $0) == p.processIdentifier } ?? 0
+      if child == 0 { usleep(20_000) }
+    }
+    guard child > 0 else { throw XCTSkip("child didn't start") }
+    let c = ProcessLookup.describe(child)
+    XCTAssertEqual(c.agent, "codex")
+    XCTAssertEqual(c.agentPid, p.processIdentifier)
+    XCTAssertFalse(c.agentVerified)
+    XCTAssertEqual(c.friendlyName, "codex (unverified)")
   }
 
   func testPiProcessDetection() {
