@@ -59,6 +59,7 @@ struct ApprovalCard: View {
   var rows: [(String, String)] {
     let path = r.path.count > 48 ? String(r.path.prefix(47)) + "…" : r.path
     var out: [(String, String)] = [("Site", r.host), ("Request", "\(r.method) \(path)")]
+    if !r.alsoCovers.isEmpty { out.append(("Also", r.alsoCovers.map(\.displayName).joined(separator: ", ") + ", this session")) }
     if let via = r.viaProgram { out.append(("Program", via)) }
     if let cwd = r.client.cwd { out.append(("Folder", (cwd as NSString).abbreviatingWithTildeInPath)) }
     return out

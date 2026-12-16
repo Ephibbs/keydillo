@@ -236,7 +236,23 @@ final class AppModel {
   private(set) var projectAccessDefault: ProjectAccess = .perKey
   private(set) var projectAccessOverrides: [String: String] = [:]
 
-  struct AccessSettings: Codable { var defaultAccess: String; var overrides: [String: String] }
+  struct AccessSettings: Codable { var defaultAccess: String; var overrides: [String: String]; var startupKeysFollow: Bool? }
+
+  /// Off (the default): startup keys under `kd` ask for Touch ID on every command. On: they follow "Ask for Touch ID"
+  /// like other keys (trusted apps don't ask; otherwise once per session), except in "Every time".
+  private(set) var startupKeysFollow = false
+  /// Startup keys approved per program session (session key → keys approved, and the Touch ID that unlocks them).
+  private var startupGrants: [String: (client: ClientProcess, keys: Set<String>, context: LAContext)] = [:]
+
+  /// Turning it on takes Touch ID, since it means fewer prompts. Turning it off ends every startup approval.
+  @discardableResult func setStartupKeysFollow(_ on: Bool) async -> Bool {
+    guard on != startupKeysFollow else { return true }
+    if on { guard await authenticate("let startup keys ask once per session, like your other keys") != nil else { return false } }
+    startupKeysFollow = on
+    do { try saveAccessSettings() } catch { startupKeysFollow = !on; return false }
+    if !on { startupGrants.removeAll() }
+    return true
+  }
 
   // MARK: Trusted apps
 
@@ -268,7 +284,8 @@ final class AppModel {
 
   /// Trusting an app takes Touch ID. The first one also saves every key again without the Keychain's Touch ID lock
   /// (keydillo then asks for Touch ID itself for everyone else). Removing the last one puts the lock back.
-  /// Still Touch ID even for trusted apps: a new key, a new site, launch-time values, and showing a key.
+  /// Still Touch ID even for trusted apps: a new key, a new site, launch-time values (unless "Startup keys too" is on),
+  /// and showing a key.
   /// Returns an error message, or nil when done or cancelled.
   func setTrusted(_ agent: String, _ on: Bool, context: LAContext? = nil) async -> String? {
     guard Self.trustableAgents.contains(agent), on != trustedAgents.contains(agent) else { return nil }
@@ -299,7 +316,8 @@ final class AppModel {
     keychain.requirePresence = !neverAsk
     events.insert(ActivityEvent(date: Date(), service: "Touch ID", method: "", path: "", process: "you", pid: getpid(), outcome: .sent, status: 0,
                                 note: on ? "trusted \(agent): it uses keys without asking" : "stopped trusting \(agent)"), at: 0)
-    Task { await engine.gate.revokeAll(); await refreshGrants() }
+    // Trusting only widens access, so other programs keep their approvals. Removing trust ends the app's sessions too.
+    if !on { Task { await engine.gate.revokeAll(); await refreshGrants() } }
     return nil
   }
 
@@ -322,17 +340,21 @@ final class AppModel {
     switch projectAccessDefault { case .everyTime: return .everyTime; case .perKey: return .perSession; case .always: return .perProject }
   }
 
-  /// Turning on "Once per app" takes Touch ID; leaving it stops trusting every app.
+  /// Turning on "Once per app" takes one Touch ID, which trusts every app keydillo can verify right away.
+  /// Leaving it stops trusting every app.
   func setAskMode(_ m: AskMode) async -> String? {
     if m == askMode { return nil }
     if m == .perApp {
       guard servicesLoaded else { return "Unlock your Mac first." }
-      guard await authenticate("trust each AI app after one Touch ID") != nil else { return nil }
+      let apps = Self.trustableAgents.joined(separator: " and ")
+      guard let ctx = await authenticate("let \(apps) use your keys without asking (new keys, new sites and showing a key still ask)") else { return nil }
+      for a in Self.trustableAgents where !trustedAgents.contains(a) {
+        if let err = await setTrusted(a, true, context: ctx) { return err }
+      }
       do { try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: trustedAgents, perApp: true))) }
       catch { return "Couldn't save that (\(error.localizedDescription))." }
       askOncePerApp = true
       if projectAccessDefault != .perKey { projectAccessDefault = .perKey; try? saveAccessSettings(); refreshSnapshot() }
-      Task { await engine.gate.revokeAll(); await refreshGrants() }
       return nil
     }
     if askOncePerApp {
@@ -376,13 +398,15 @@ final class AppModel {
     if let d = keychain.setting("projectAccess"), !d.isEmpty, let s = try? JSONDecoder().decode(AccessSettings.self, from: d) {
       projectAccessDefault = ProjectAccess(rawValue: s.defaultAccess) ?? .perKey
       projectAccessOverrides = s.overrides
+      startupKeysFollow = s.startupKeysFollow ?? false
     }
     // Earlier builds had a separate "Ask for Touch ID (new keys)" choice; "every time" carries over, 15 minutes becomes once per session.
     if oldKeyDefault == "eachRequest" && projectAccessDefault == .perKey { projectAccessDefault = .everyTime; try? saveAccessSettings() }
   }
 
   private func saveAccessSettings() throws {
-    let d = try JSONEncoder().encode(AccessSettings(defaultAccess: projectAccessDefault.rawValue, overrides: projectAccessOverrides))
+    let d = try JSONEncoder().encode(AccessSettings(defaultAccess: projectAccessDefault.rawValue, overrides: projectAccessOverrides,
+                                                    startupKeysFollow: startupKeysFollow ? true : nil))
     try keychain.setSetting("projectAccess", d)
   }
 
@@ -932,16 +956,30 @@ final class AppModel {
                                   note: "opened \(name) \(access.span)"), at: 0)
       return .opened(project: name, services: keys.map(\.name), span: access.span)
     case .launchValues(let names):
-      // Only keydillo's own signed `kd` may receive values, and only launch-time keys, each approved like any request.
+      // Only keydillo's own signed `kd` may receive values, and only launch-time keys.
       guard ProcessLookup.isKeydilloBinary(caller.pid) else { return .error("launch-time values are only given to keydillo's own kd command") }
       guard servicesLoaded else { return .error("The Mac is locked, so keydillo can't read keys yet.") }
       let command = ProcessLookup.arguments(of: caller.pid).dropFirst().filter { $0 != "run" && $0 != "--" }.joined(separator: " ")
       let keys = names.compactMap(service(named:)).filter(\.isLaunchTime)
       guard !keys.isEmpty else { return .values([:]) }
-      // Always a fresh Touch ID that names the command: these values end up readable inside the program.
-      if ModelApprover.screenLocked { return .error("The Mac is locked; launch-time keys need Touch ID.") }
-      let reason = "give \(keys.map(\.displayName).joined(separator: ", ")) to: \(command)\n\nAnything this command runs can read \(keys.count == 1 ? "it" : "them")."
-      guard let ctx = await authenticate(reason) else { return .values([:]) }
+      // A fresh Touch ID that names the command (these values end up readable inside the program), unless the user
+      // chose to have startup keys follow "Ask for Touch ID".
+      let wanted = Set(keys.map(\.name))
+      startupGrants = startupGrants.filter { $0.value.client.sessionAlive }
+      var ctx: LAContext?
+      let follow = startupKeysFollow && askMode != .everyTime && caller.identified
+      if follow && Self.isTrusted(caller) {
+        ctx = nil   // a trusted app: keys are stored without the Touch ID lock
+      } else if follow, let g = startupGrants[caller.sessionKey], wanted.isSubset(of: g.keys) {
+        ctx = g.context
+      } else {
+        if ModelApprover.screenLocked { return .error("The Mac is locked; launch-time keys need Touch ID.") }
+        let span = follow ? "\n\nkeydillo won't ask again for these keys in this session." : ""
+        let reason = "give \(keys.map(\.displayName).joined(separator: ", ")) to: \(command)\n\nAnything this command runs can read \(keys.count == 1 ? "it" : "them").\(span)"
+        guard let c = await authenticate(reason) else { return .values([:]) }
+        ctx = c
+        if follow { startupGrants[caller.sessionKey] = (caller, wanted.union(startupGrants[caller.sessionKey]?.keys ?? []), c) }
+      }
       var out: [String: String] = [:]
       for svc in keys {
         let name = svc.name

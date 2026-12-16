@@ -56,6 +56,7 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
   }
 
   /// True when the agent's code signature matches its maker (set by `describe`): Claude Code by Anthropic, Cursor by Anysphere.
+  /// False when it was started in a mode that runs other code, such as `ELECTRON_RUN_AS_NODE=1`.
   public var agentVerified = false
 
   /// What the approval prompt calls the caller. "Claude Code" only when Anthropic's signature checks out;
@@ -135,8 +136,9 @@ public enum ProcessLookup {
       if parent <= 1 || parent == cur { break }
       cur = parent
     }
-    if let a = p.agentPid, let team = verifiedTeam(p.agent) {
-      p.agentVerified = signingTeam(a) == team
+    if let a = p.agentPid, let team = verifiedTeam(p.agent), let name = verifiedName(p.agent) {
+      let line = commandLine(of: a)
+      p.agentVerified = signingTeam(a) == team && !runsOtherCode(agent: name, args: line.args, env: line.env)
     }
     // Requests that come through keydillo's own proxy (`kd`, or a Claude Code session's routing) arrive from the
     // keydillo command, not the program that made them. Name the program it serves, after checking it really is
@@ -244,6 +246,22 @@ public extension ProcessLookup {
     guard let a = agent?.lowercased() else { return nil }
     return agentTeams.first { a.hasPrefix($0.prefix) }?.team
   }
+  /// Switches that make an agent's signed binary run code its maker didn't ship. Claude Code is a Bun executable:
+  /// `BUN_OPTIONS="--preload x.js" claude` runs x.js. Cursor is Electron: `ELECTRON_RUN_AS_NODE=1 Cursor x.js`,
+  /// `NODE_OPTIONS="--require x.js"` and `--inspect` do the same. The signature still checks out, so these are refused.
+  static let otherCodeSwitches: [String: (env: [String], args: [String])] = [
+    "Claude Code": (env: ["BUN_OPTIONS", "BUN_BE_BUN", "BUN_INSPECT", "BUN_INSPECT_CONNECT_TO"], args: []),
+    "Cursor": (env: ["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"], args: ["--inspect", "--remote-debugging"]),
+  ]
+
+  /// True when the agent process was started with a switch from `otherCodeSwitches`, or its command line can't be
+  /// read (then keydillo can't tell, so it doesn't verify the agent).
+  static func runsOtherCode(agent: String, args: [String], env: [String: String]) -> Bool {
+    guard !args.isEmpty, let switches = otherCodeSwitches[agent] else { return true }
+    if switches.env.contains(where: { env[$0] != nil }) { return true }
+    return args.dropFirst().contains { arg in switches.args.contains { arg.hasPrefix($0) } }
+  }
+
   /// Names of the AI apps keydillo can verify by code signature.
   public static var verifiedAgentNames: [String] { agentTeams.map(\.name) }
   public static func verifiedName(_ agent: String?) -> String? {

@@ -42,6 +42,11 @@ struct SettingsView: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(Theme.fill))
           }
         }
+        if model.askMode != .everyTime {
+          Toggle("Startup keys too", isOn: Binding(get: { model.startupKeysFollow }, set: { v in Task { await model.setStartupKeysFollow(v) } }))
+            .toggleStyle(.checkbox)
+            .help("Off: keys a program reads as it starts (used with kd) ask for Touch ID on every command. On: they follow this setting like your other keys.")
+        }
         if let askError { Text(askError).font(.system(size: 12)).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true) }
       }
       PhoneSettingsSection()
@@ -100,7 +105,7 @@ struct SettingsView: View {
   var askNote: String {
     switch model.askMode {
     case .everyTime, .perSession: return "Projects can change this on their page."
-    case .perApp: return "Claude Code and Cursor ask once, then use your keys without asking, even while your Mac is locked. New keys, new sites and showing a key still ask. Other programs ask once per session."
+    case .perApp: return "Claude Code and Cursor use your keys without asking, even while your Mac is locked. New keys, new sites, startup keys and showing a key still ask. Other programs ask once per session for each project."
     case .perProject: return "Any program in a project's folder can use its keys until keydillo quits, even while your Mac is locked."
     }
   }

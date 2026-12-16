@@ -64,6 +64,16 @@ public final class ProxyEngine: @unchecked Sendable {
     self.session = URLSession(configuration: cfg, delegate: NoRedirects(), delegateQueue: nil)
   }
 
+  /// Keys a once-per-session approval for `svc` also covers: the same project's other keys that ask once per session.
+  /// Keys set to ask every time, or for a time window, and launch-time keys keep their own prompts.
+  func sessionSiblings(of svc: ServiceConfig) -> [(name: String, displayName: String)] {
+    guard case .perProcess = svc.approval else { return [] }
+    return services().filter {
+      guard $0.project == svc.project, $0.name != svc.name, !$0.isLaunchTime, case .perProcess = $0.approval else { return false }
+      return true
+    }.map { ($0.name, $0.displayName) }
+  }
+
   /// A program connecting to keydillo's local Postgres endpoint as `name`: approved like any key request
   /// (Touch ID per the key's setting), then the real connection string is returned for keydillo to log in with.
   public func databaseLogin(_ name: String, database: String, client: ClientProcess) async -> Result<PostgresTarget, PostgresProxy.Refusal> {
@@ -75,7 +85,8 @@ public final class ProxyEngine: @unchecked Sendable {
       onEvent(ActivityEvent(date: Date(), service: name, method: "CONNECT", path: "/" + database, process: client.displayName,
                             pid: client.pid, outcome: outcome, status: outcome == .sent ? 200 : 403, note: note))
     }
-    let approval = ApprovalRequest(service: name, displayName: svc.displayName, host: "database", method: "CONNECT", path: "/" + database, client: client)
+    var approval = ApprovalRequest(service: name, displayName: svc.displayName, host: "database", method: "CONNECT", path: "/" + database, client: client)
+    approval.alsoCovers = sessionSiblings(of: svc)
     let ctx: LAContext?
     switch await gate.authorize(svc, approval) {
     case .approved(let c): ctx = c
@@ -186,8 +197,9 @@ public final class ProxyEngine: @unchecked Sendable {
         hint: "Remove the placeholder from the \(place); keydillo adds the key itself. If this API really needs the key there, the user can allow it for \(name) in keydillo."))
     }
 
-    let approval = ApprovalRequest(service: name, displayName: svc.displayName, host: svc.upstreamHost,
+    var approval = ApprovalRequest(service: name, displayName: svc.displayName, host: svc.upstreamHost,
                                    method: req.method, path: upstreamPath, client: client)
+    approval.alsoCovers = sessionSiblings(of: svc)
     // Opt-in: the first request of a new kind (method and path, IDs folded) needs its own Touch ID naming it.
     let kind = ServiceConfig.requestKind(method: req.method, path: decodedPath)
     if !svc.knowsKind(kind) {
