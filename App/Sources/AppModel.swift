@@ -299,7 +299,8 @@ final class AppModel {
     keychain.requirePresence = !neverAsk
     events.insert(ActivityEvent(date: Date(), service: "Touch ID", method: "", path: "", process: "you", pid: getpid(), outcome: .sent, status: 0,
                                 note: on ? "trusted \(agent): it uses keys without asking" : "stopped trusting \(agent)"), at: 0)
-    Task { await engine.gate.revokeAll(); await refreshGrants() }
+    // Trusting only widens access, so other programs keep their approvals. Removing trust ends the app's sessions too.
+    if !on { Task { await engine.gate.revokeAll(); await refreshGrants() } }
     return nil
   }
 
@@ -322,17 +323,21 @@ final class AppModel {
     switch projectAccessDefault { case .everyTime: return .everyTime; case .perKey: return .perSession; case .always: return .perProject }
   }
 
-  /// Turning on "Once per app" takes Touch ID; leaving it stops trusting every app.
+  /// Turning on "Once per app" takes one Touch ID, which trusts every app keydillo can verify right away.
+  /// Leaving it stops trusting every app.
   func setAskMode(_ m: AskMode) async -> String? {
     if m == askMode { return nil }
     if m == .perApp {
       guard servicesLoaded else { return "Unlock your Mac first." }
-      guard await authenticate("trust each AI app after one Touch ID") != nil else { return nil }
+      let apps = Self.trustableAgents.joined(separator: " and ")
+      guard let ctx = await authenticate("let \(apps) use your keys without asking (new keys, new sites and showing a key still ask)") else { return nil }
+      for a in Self.trustableAgents where !trustedAgents.contains(a) {
+        if let err = await setTrusted(a, true, context: ctx) { return err }
+      }
       do { try keychain.setSetting("trustedApps", JSONEncoder().encode(TrustSettings(agents: trustedAgents, perApp: true))) }
       catch { return "Couldn't save that (\(error.localizedDescription))." }
       askOncePerApp = true
       if projectAccessDefault != .perKey { projectAccessDefault = .perKey; try? saveAccessSettings(); refreshSnapshot() }
-      Task { await engine.gate.revokeAll(); await refreshGrants() }
       return nil
     }
     if askOncePerApp {

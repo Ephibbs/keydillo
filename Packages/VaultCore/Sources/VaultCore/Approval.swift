@@ -8,6 +8,9 @@ public struct ApprovalRequest: Sendable {
   public var method: String
   public var path: String
   public var client: ClientProcess
+  /// The project's other keys that a once-per-session approval also covers for this session (name, display name).
+  /// One Touch ID then covers the project, not each of its keys.
+  public var alsoCovers: [(name: String, displayName: String)] = []
 
   public init(service: String, displayName: String, host: String, method: String, path: String, client: ClientProcess) {
     self.service = service; self.displayName = displayName; self.host = host; self.method = method; self.path = path; self.client = client
@@ -20,6 +23,10 @@ public struct ApprovalRequest: Sendable {
       return "give your \(displayName) key to \(client.friendlyName)"
     }
     // macOS shows this after '"keydillo" is trying to': keydillo is trying to use your OpenAI key for Claude Code.
+    if !alsoCovers.isEmpty {
+      let others = alsoCovers.map(\.displayName).joined(separator: ", ")
+      return "use your \(displayName) key for \(client.friendlyName) (and \(others), for this session)"
+    }
     return "use your \(displayName) key for \(client.friendlyName)"
   }
 
@@ -168,7 +175,14 @@ public actor ApprovalGate {
     if case .approved(let ctx) = result, request.client.identified {
       switch service.approval {
       case .eachRequest: break
-      case .perProcess: grants[key(service, request.client)] = Grant(context: ctx, expires: nil, client: request.client, used: now())
+      case .perProcess:
+        let g = Grant(context: ctx, expires: nil, client: request.client, used: now())
+        grants[key(service, request.client)] = g
+        // The same session may use the project's other once-per-session keys without asking again. Only with a
+        // Touch ID context, which also unlocks those keys (a phone answer releases one value, not the project).
+        for other in request.alsoCovers where ctx != nil && grants["\(other.name)|\(request.client.sessionKey)"] == nil {
+          grants["\(other.name)|\(request.client.sessionKey)"] = g
+        }
       case .window(let m): grants[key(service, request.client)] = Grant(context: ctx, expires: now().addingTimeInterval(Double(m) * 60), client: request.client, used: now())
       }
     }

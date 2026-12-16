@@ -840,6 +840,56 @@ final class CallerScopeTests: XCTestCase {
   func req(_ s: ServiceConfig, _ c: ClientProcess) -> ApprovalRequest {
     ApprovalRequest(service: s.name, displayName: s.displayName, host: s.upstreamHost, method: "GET", path: "/", client: c)
   }
+
+  /// Answers with a Touch ID context, as the Mac's own prompt does.
+  final class ContextApprover: Approver, @unchecked Sendable {
+    var calls = 0
+    var withContext = true
+    func approve(_ request: ApprovalRequest) async -> ApprovalResult { calls += 1; return .approved(withContext ? LAContext() : nil) }
+  }
+
+  func testOneApprovalCoversTheProjectsSessionKeys() async {
+    let a = ContextApprover(); let gate = ApprovalGate(approver: a)
+    let s1 = ServiceConfig(name: "openai", project: "app", upstreamHost: "h", authHeader: "k", approval: .perProcess)
+    let s2 = ServiceConfig(name: "stripe", project: "app", upstreamHost: "h2", authHeader: "k", approval: .perProcess)
+    var c = ClientProcess(pid: 100, name: "node", startTime: 5); c.rootPid = 10; c.rootStart = 1
+    var first = req(s1, c); first.alsoCovers = [(s2.name, s2.displayName)]
+    _ = await gate.authorize(s1, first)
+    _ = await gate.authorize(s2, req(s2, c))
+    XCTAssertEqual(a.calls, 1, "the project's other key needs no second Touch ID in the same session")
+    var other = ClientProcess(pid: 200, name: "node", startTime: 7); other.rootPid = 20; other.rootStart = 2
+    _ = await gate.authorize(s2, req(s2, other))
+    XCTAssertEqual(a.calls, 2, "another session still asks")
+    await gate.revokeAll(service: "stripe")
+    _ = await gate.authorize(s2, req(s2, c))
+    XCTAssertEqual(a.calls, 3, "revoking one key ends it for that session")
+  }
+
+  func testAnswerWithoutContextCoversOnlyItsKey() async {
+    // A phone answer releases one key's value, not the project's.
+    let a = ContextApprover(); a.withContext = false; let gate = ApprovalGate(approver: a)
+    let s1 = ServiceConfig(name: "openai", project: "app", upstreamHost: "h", authHeader: "k", approval: .perProcess)
+    let s2 = ServiceConfig(name: "stripe", project: "app", upstreamHost: "h2", authHeader: "k", approval: .perProcess)
+    var c = ClientProcess(pid: 100, name: "node", startTime: 5); c.rootPid = 10; c.rootStart = 1
+    var first = req(s1, c); first.alsoCovers = [(s2.name, s2.displayName)]
+    _ = await gate.authorize(s1, first)
+    _ = await gate.authorize(s2, req(s2, c))
+    XCTAssertEqual(a.calls, 2)
+  }
+
+  func testSessionSiblingsAreTheProjectsOncePerSessionKeys() {
+    let mine = ServiceConfig(name: "openai", project: "app", upstreamHost: "h", authHeader: "k", approval: .perProcess)
+    let same = ServiceConfig(name: "stripe", displayName: "Stripe", project: "app", upstreamHost: "h", authHeader: "k", approval: .perProcess)
+    let every = ServiceConfig(name: "bank", project: "app", upstreamHost: "h", authHeader: "k", approval: .eachRequest)
+    var launch = ServiceConfig(name: "db", project: "app", upstreamHost: "h", authHeader: "k", approval: .perProcess); launch.launchTime = true
+    let elsewhere = ServiceConfig(name: "resend", project: "other", upstreamHost: "h", authHeader: "k", approval: .perProcess)
+    let engine = ProxyEngine(services: { [mine, same, every, launch, elsewhere] }, secrets: MemorySecrets(), approver: StubApprover())
+    XCTAssertEqual(engine.sessionSiblings(of: mine).map(\.name), ["stripe"])
+    XCTAssertEqual(engine.sessionSiblings(of: every).map(\.name), [], "a key that asks every time covers nothing else")
+    var r = ApprovalRequest(service: "openai", displayName: "OpenAI", host: "h", method: "GET", path: "/", client: ClientProcess(pid: 1, name: "node"))
+    r.alsoCovers = engine.sessionSiblings(of: mine)
+    XCTAssertEqual(r.reason, "use your OpenAI key for node (and Stripe, for this session)")
+  }
   func testApprovalsBelongToTheCallersTree() async {
     let a = StubApprover(); let gate = ApprovalGate(approver: a)
     let s = ServiceConfig(name: "x", upstreamHost: "h", authHeader: "k", approval: .perProcess)
