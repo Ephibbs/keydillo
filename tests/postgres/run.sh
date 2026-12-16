@@ -31,4 +31,21 @@ $PSQL -h $D/pg -p 15432 -U postgres -d appdb -qc 'grant all on schema public to 
 L4=$(proxy 17804 pooler 'postgresql://bouncer_user:test-bouncer-pass@127.0.0.1:16432/appdb?pgbouncer=true&connection_limit=1')
 ok "PgBouncer (transaction pooling, like Supabase's pooler): node-postgres" '[[ $(DATABASE_URL=$L4 node node-check.js) == *"node-pg pool 10"* ]]'
 ok "PgBouncer: Prisma with pgbouncer=true" '[[ $(DATABASE_URL=$L4 node prisma-check.js) == "prisma count 3" ]]'
+# TLS from keydillo to the database: the server's own view (pg_stat_ssl) and what the proxy negotiated.
+V="select ssl::text || ',' || version from pg_stat_ssl where pid = pg_backend_pid()"
+ok "require: TLS 1.3 to the database" '[[ $($PSQL "$L" -Atc "$V") == "true,TLSv1.3" ]] && grep -q "upstream localhost: TLSv1.3" $D/px17801'
+L5=$(proxy 17805 db "postgresql://scram_user:test-scram-pass@localhost:15432/appdb?sslmode=verify-full&sslrootcert=$D/pg/ca.crt")
+ok "verify-full with the CA: TLS 1.3" '[[ $($PSQL "$L5" -Atc "$V") == "true,TLSv1.3" ]]'
+L6=$(proxy 17806 db "postgresql://scram_user:test-scram-pass@127.0.0.1:15432/appdb?sslmode=verify-full&sslrootcert=$D/pg/ca.crt")
+ok "verify-full refuses a certificate for another name" '[[ $($PSQL "$L6" -c "select 1" 2>&1) == *"couldn'"'"'t connect to the database"* ]]'
+L7=$(proxy 17807 db "postgresql://scram_user:test-scram-pass@127.0.0.1:15432/appdb?sslmode=verify-ca&sslrootcert=$D/pg/ca.crt")
+ok "verify-ca checks the chain, not the name" '[[ $($PSQL "$L7" -Atc "$V") == "true,TLSv1.3" ]]'
+L8=$(proxy 17808 db "postgresql://scram_user:test-scram-pass@localhost:15432/appdb?sslmode=verify-ca")
+ok "verify-ca refuses a CA this Mac doesn't trust" '[[ $($PSQL "$L8" -c "select 1" 2>&1) == *"couldn'"'"'t connect to the database"* ]]'
+L9=$(proxy 17809 pooler 'postgresql://bouncer_user:test-bouncer-pass@127.0.0.1:16432/appdb?sslmode=require')
+ok "require refuses a server without TLS (PgBouncer here)" '[[ $($PSQL "$L9" -c "select 1" 2>&1) == *"couldn'"'"'t connect to the database"* ]]'
+L10=$(proxy 17810 pooler 'postgresql://bouncer_user:test-bouncer-pass@127.0.0.1:16432/appdb?sslmode=prefer')
+ok "prefer falls back to plain when the server has no TLS" '[[ $($PSQL "$L10" -Atc "select 1") == "1" ]]'
+L11=$(proxy 17811 db 'postgresql://scram_user:test-scram-pass@localhost:15432/appdb?sslmode=disable')
+ok "disable never sends SSLRequest (server requires TLS: refused)" '[[ $($PSQL "$L11" -c "select 1" 2>&1) == *"pg_hba.conf rejects connection"*"no encryption"* ]]'
 print "\n$pass passed, $fail failed"

@@ -346,7 +346,7 @@ final class AppModel {
     if m == askMode { return nil }
     if m == .perApp {
       guard servicesLoaded else { return "Unlock your Mac first." }
-      let apps = Self.trustableAgents.joined(separator: " and ")
+      let apps = ProcessLookup.joinedList(Self.trustableAgents)
       guard let ctx = await authenticate("let \(apps) use your keys without asking (new keys, new sites and showing a key still ask)") else { return nil }
       for a in Self.trustableAgents where !trustedAgents.contains(a) {
         if let err = await setTrusted(a, true, context: ctx) { return err }

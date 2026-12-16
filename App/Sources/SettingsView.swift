@@ -1,5 +1,6 @@
 import SwiftUI
 import ServiceManagement
+import VaultCore
 
 struct SettingsView: View {
   @Environment(AppModel.self) private var model
@@ -105,7 +106,7 @@ struct SettingsView: View {
   var askNote: String {
     switch model.askMode {
     case .everyTime, .perSession: return "Projects can change this on their page."
-    case .perApp: return "Claude Code and Cursor use your keys without asking, even while your Mac is locked. New keys, new sites, startup keys and showing a key still ask. Other programs ask once per session for each project."
+    case .perApp: return "\(ProcessLookup.verifiedAgentList) use your keys without asking, even while your Mac is locked. New keys, new sites, startup keys and showing a key still ask. Other programs ask once per session for each project."
     case .perProject: return "Any program in a project's folder can use its keys until keydillo quits, even while your Mac is locked."
     }
   }

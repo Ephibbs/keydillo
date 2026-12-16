@@ -10,6 +10,11 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
   public var agentPid: Int32?
   /// Start time of the agent ancestor, so a recycled pid is not mistaken for the same agent.
   public var agentStart: UInt64 = 0
+  /// An app that runs several agents and outlives them (T3 Code), when one started the caller: its pid and start.
+  /// It only widens the session (one approval covers all its threads until it quits). It is never trusted and
+  /// never named: `agent` and `agentVerified` still come from the nearest agent.
+  public var hostPid: Int32?
+  public var hostStart: UInt64 = 0
   /// Process start time, so a recycled pid is not mistaken for the same process.
   public var startTime: UInt64
   /// Full path of the calling executable.
@@ -41,8 +46,10 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
     return "\(pid)|\(startTime)"
   }
 
-  /// The process whose lifetime an approval follows: the AI tool, else the Unix session leader, else nil (the caller itself).
+  /// The process whose lifetime an approval follows: the app hosting the AI tool (T3 Code), else the AI tool, else the
+  /// Unix session leader, else nil (the caller itself).
   public var sessionProcess: (pid: Int32, start: UInt64)? {
+    if let h = hostPid, h > 0, hostStart > 0 { return (h, hostStart) }
     if let a = agentPid, a > 0, agentStart > 0 { return (a, agentStart) }
     if rootPid > 0 { return (rootPid, rootStart) }
     return nil
@@ -55,7 +62,8 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
     return ProcessLookup.startTime(of: s.pid) == s.start
   }
 
-  /// True when the agent's code signature matches its maker (set by `describe`): Claude Code by Anthropic, Cursor by Anysphere.
+  /// True when the agent's code signature matches its maker (set by `describe`): Claude Code by Anthropic, Cursor by Anysphere,
+  /// Codex by OpenAI.
   /// False when it was started in a mode that runs other code, such as `ELECTRON_RUN_AS_NODE=1`.
   public var agentVerified = false
 
@@ -124,7 +132,10 @@ public enum ProcessLookup {
     p.path = path(of: pid)
     p.cwd = cwd(of: pid)
     var cur = pid
-    for _ in 0..<12 {
+    for _ in 0..<16 {
+      let exe = path(of: cur)
+      // The outermost session host wins: T3 Code's app rather than its server, so the session lasts until T3 quits.
+      if isSessionHost(path: exe) { p.hostPid = cur; p.hostStart = startTime(of: cur) }
       let n = name(of: cur).lowercased()
       if p.agent == nil, agentNames.contains(where: { n == $0 || n.hasPrefix($0 + "-") || n.hasPrefix($0 + ".") }) { p.agent = name(of: cur); p.agentPid = cur; p.agentStart = startTime(of: cur) }
       // Claude Code's native installer names its binary after the version (…/claude/versions/2.1.319).
@@ -147,6 +158,7 @@ public enum ProcessLookup {
       if let owner = served.owner {
         let o = describe(owner)
         p.agent = o.agent; p.agentPid = o.agentPid; p.agentStart = o.agentStart; p.agentVerified = o.agentVerified
+        if p.hostPid == nil { p.hostPid = o.hostPid; p.hostStart = o.hostStart }
         if p.agent == nil { p.name = o.name }
       } else if let command = served.command {
         p.name = command
@@ -159,6 +171,22 @@ public enum ProcessLookup {
       p.rootPid = sid; p.rootStart = startTime(of: sid); p.rootPath = path(of: sid)
     }
     return p
+  }
+
+  /// True for T3 Code's own executable: …/T3 Code….app/Contents/MacOS/T3 Code…, which is both the desktop app and
+  /// (with ELECTRON_RUN_AS_NODE=1) its server that starts each thread's agent (Claude Code, Codex, Pi…). Without
+  /// this, each T3 thread's agent would be its own session and ask again. Its helper apps (inside Contents/Frameworks)
+  /// never start agents and don't count.
+  ///
+  /// Matched by path, not signature, on purpose: being a session host gives nothing but a session of its own. A
+  /// program that copies this layout only groups its own children, which it started anyway; it can't join the real
+  /// T3's session (that needs the real T3's pid and start time) and it never makes an agent verified or trusted.
+  public static func isSessionHost(path: String) -> Bool {
+    let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+    guard parts.count >= 4, !path.contains("/Contents/Frameworks/") else { return false }
+    let exe = parts[parts.count - 1], macOS = parts[parts.count - 2], contents = parts[parts.count - 3], bundle = parts[parts.count - 4]
+    return macOS == "MacOS" && contents == "Contents" && bundle.hasSuffix(".app")
+      && bundle.hasPrefix("T3 Code") && exe.hasPrefix("T3 Code")
   }
 
   /// Identifies Pi when run directly or under node/bun, without substring-matching "pi" against unrelated names like pip.
@@ -237,21 +265,34 @@ import Security
 public extension ProcessLookup {
   /// Anthropic's Apple team ID, which signs Claude Code.
   static let anthropicTeam = "Q6L2SF6YDW"
-  /// Apple developer teams that sign each agent we name without "(unverified)".
-  static let agentTeams: [(prefix: String, team: String, name: String)] = [
-    ("claude", anthropicTeam, "Claude Code"),
-    ("cursor", "VDXQ22DGB9", "Cursor"),   // Anysphere, Inc.
+  /// OpenAI's Apple team ID ("Developer ID Application: OpenAI OpCo, LLC"), which signs the Codex CLI.
+  static let openAITeam = "2DC432GLL2"
+  /// Apple developer teams that sign each agent we name without "(unverified)". `exact`: only an executable with exactly
+  /// this file name matches. Codex needs it: the Codex CLI binary is named `codex` (npm's
+  /// …/vendor/<target>/bin/codex, ChatGPT's CodexCLI.app/Contents/MacOS/codex), but OpenAI signs other binaries too,
+  /// such as `codex-code-mode-host`, which runs JavaScript it is sent, and the Codex desktop app is Electron ("Codex").
+  /// npm's `codex` command is a node script that starts the native binary; that node process is never matched.
+  static let agentTeams: [(prefix: String, team: String, name: String, exact: Bool)] = [
+    ("claude", anthropicTeam, "Claude Code", false),
+    ("cursor", "VDXQ22DGB9", "Cursor", false),   // Anysphere, Inc.
+    ("codex", openAITeam, "Codex", true),
   ]
-  static func verifiedTeam(_ agent: String?) -> String? {
-    guard let a = agent?.lowercased() else { return nil }
-    return agentTeams.first { a.hasPrefix($0.prefix) }?.team
+  static func agentTeam(_ agent: String?) -> (prefix: String, team: String, name: String, exact: Bool)? {
+    guard let agent else { return nil }
+    let a = agent.lowercased()
+    return agentTeams.first { $0.exact ? agent == $0.prefix : a.hasPrefix($0.prefix) }
   }
+  static func verifiedTeam(_ agent: String?) -> String? { agentTeam(agent)?.team }
   /// Switches that make an agent's signed binary run code its maker didn't ship. Claude Code is a Bun executable:
   /// `BUN_OPTIONS="--preload x.js" claude` runs x.js. Cursor is Electron: `ELECTRON_RUN_AS_NODE=1 Cursor x.js`,
   /// `NODE_OPTIONS="--require x.js"` and `--inspect` do the same. The signature still checks out, so these are refused.
   static let otherCodeSwitches: [String: (env: [String], args: [String])] = [
     "Claude Code": (env: ["BUN_OPTIONS", "BUN_BE_BUN", "BUN_INSPECT", "BUN_INSPECT_CONNECT_TO"], args: []),
     "Cursor": (env: ["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"], args: ["--inspect", "--remote-debugging"]),
+    // Codex is a native Rust binary: no embedded script runtime, preload or inspector switch to turn off. It runs
+    // commands for its model, as every agent here does; code-mode JavaScript runs in `codex-code-mode-host`,
+    // which is never verified (see `agentTeams`).
+    "Codex": (env: [], args: []),
   ]
 
   /// True when the agent process was started with a switch from `otherCodeSwitches`, or its command line can't be
@@ -264,10 +305,12 @@ public extension ProcessLookup {
 
   /// Names of the AI apps keydillo can verify by code signature.
   public static var verifiedAgentNames: [String] { agentTeams.map(\.name) }
-  public static func verifiedName(_ agent: String?) -> String? {
-    guard let a = agent?.lowercased() else { return nil }
-    return agentTeams.first { a.hasPrefix($0.prefix) }?.name
+  /// "Claude Code, Cursor and Codex", for prompts and settings text.
+  static var verifiedAgentList: String { joinedList(verifiedAgentNames) }
+  static func joinedList(_ names: [String]) -> String {
+    names.count < 2 ? names.joined() : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
   }
+  public static func verifiedName(_ agent: String?) -> String? { agentTeam(agent)?.name }
 
   /// The command line of `pid`.
   static func arguments(of pid: Int32) -> [String] { commandLine(of: pid).args }

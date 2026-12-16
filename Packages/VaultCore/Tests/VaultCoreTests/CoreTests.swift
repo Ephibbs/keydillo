@@ -580,6 +580,57 @@ final class DevValueTests: XCTestCase {
 }
 
 final class PostgresProxyTests: XCTestCase {
+  /// A one-connection fake server on 127.0.0.1: reads the 8-byte SSLRequest, answers `reply`, then closes.
+  func fakeServer(reply: String) -> (port: UInt16, got: () -> Data) {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    var addr = sockaddr_in(); addr.sin_family = sa_family_t(AF_INET); addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    Darwin.listen(fd, 1)
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+    let box = DataBox()
+    Thread.detachNewThread {
+      let c = accept(fd, nil, nil)
+      box.data = PostgresProxy.readExact(c, 8) ?? Data()
+      _ = PostgresProxy.writeAll(c, Data(reply.utf8))
+      usleep(200_000)
+      close(c); close(fd)
+      box.done.signal()
+    }
+    return (UInt16(bigEndian: addr.sin_port), { box.done.wait(); return box.data })
+  }
+  final class DataBox: @unchecked Sendable { var data = Data(); let done = DispatchSemaphore(value: 0) }
+
+  func testSSLRequestRefusedIsReportedSoPreferCanFallBack() {
+    let s = fakeServer(reply: "N")
+    let r = TLSStream.connect(host: "127.0.0.1", port: Int(s.port), verify: .none, timeout: 5)
+    guard case .failure(let f) = r else { return XCTFail("connected") }
+    XCTAssertEqual(f, .refused)
+    XCTAssertEqual(s.got(), Data([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]))   // length 8, code 80877103
+  }
+
+  func testNoTLSAfterYesFailsInsteadOfHanging() {
+    let s = fakeServer(reply: "S")   // says yes, then closes without a handshake
+    let start = Date()
+    let r = TLSStream.connect(host: "127.0.0.1", port: Int(s.port), verify: .none, timeout: 5)
+    guard case .failure(let f) = r else { return XCTFail("connected") }
+    XCTAssertNotEqual(f, .refused)
+    XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    _ = s.got()
+  }
+
+  func testUpstreamSSLModes() {
+    // A closed port: every mode that tries TLS fails cleanly (nil), as before.
+    let proxy = PostgresProxy(port: 0) { _, _, _ in .failure(PostgresProxy.Refusal("")) }
+    for mode in ["require", "verify-ca", "verify-full", "prefer"] {
+      XCTAssertNil(proxy.connectUpstream(PostgresURL.parse("postgresql://u:p@127.0.0.1:1/db?sslmode=\(mode)")!), mode)
+    }
+    // require doesn't fall back to plain when the server says 'N' (prefer's fallback is in tests/postgres/run.sh).
+    let n1 = fakeServer(reply: "N")
+    XCTAssertTrue(proxy.connectUpstream(PostgresURL.parse("postgresql://u:p@127.0.0.1:\(n1.port)/db?sslmode=require")!) == nil)
+    _ = n1.got()
+  }
+
   func testLocalURLKeepsDatabaseAndProgramOptionsButNoSecrets() {
     let t = PostgresURL.parse("postgresql://postgres.abcd:FAKEpass%21@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require&connection_limit=1")!
     XCTAssertEqual(t.host, "aws-0-us-east-1.pooler.supabase.com"); XCTAssertEqual(t.port, 6543)
@@ -626,8 +677,129 @@ final class CallerNameTests: XCTestCase {
     cursor.agentVerified = true
     XCTAssertEqual(cursor.friendlyName, "Cursor")
     XCTAssertEqual(ProcessLookup.verifiedTeam("Cursor"), "VDXQ22DGB9")
-    XCTAssertNil(ProcessLookup.verifiedTeam("codex"))
-    XCTAssertEqual(ClientProcess(pid: 1, name: "keydillo", agent: "codex", agentPid: 2).friendlyName, "codex (unverified)")
+  }
+
+  func testCodexIsNamedOnlyWhenItsSignatureChecksOut() {
+    var codex = ClientProcess(pid: 1, name: "keydillo", agent: "codex", agentPid: 2)
+    XCTAssertEqual(codex.friendlyName, "codex (unverified)")
+    codex.agentVerified = true
+    XCTAssertEqual(codex.friendlyName, "Codex")
+    XCTAssertEqual(ProcessLookup.verifiedTeam("codex"), "2DC432GLL2")
+    XCTAssertEqual(ProcessLookup.verifiedName("codex"), "Codex")
+    // Only the CLI binary itself: not OpenAI's code-mode host (runs JavaScript it's sent), the Electron desktop app,
+    // or npm's node wrapper.
+    XCTAssertNil(ProcessLookup.verifiedTeam("codex-code-mode-host"))
+    XCTAssertNil(ProcessLookup.verifiedTeam("Codex"))
+    XCTAssertNil(ProcessLookup.verifiedTeam("codex.js"))
+    XCTAssertNil(ProcessLookup.verifiedTeam("node"))
+    // Codex has an entry, so a readable command line can verify it (no entry means never verified).
+    XCTAssertFalse(ProcessLookup.runsOtherCode(agent: "Codex", args: ["codex", "exec", "hi"], env: ["PATH": "/usr/bin"]))
+    XCTAssertTrue(ProcessLookup.runsOtherCode(agent: "Codex", args: [], env: [:]))
+    XCTAssertEqual(ProcessLookup.verifiedAgentNames, ["Claude Code", "Cursor", "Codex"])
+    XCTAssertEqual(ProcessLookup.verifiedAgentList, "Claude Code, Cursor and Codex")
+    XCTAssertEqual(ProcessLookup.joinedList(["Claude Code", "Cursor"]), "Claude Code and Cursor")
+  }
+
+  func testCodexAncestorIsTheNativeBinary() throws {
+    // A real `codex` executable as an ancestor is found as the agent (by its file name), so the whole Codex tree
+    // shares its session. Uses a copy of /bin/bash named codex; unsigned by OpenAI, so it stays unverified.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kd-codex-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fake = dir.appendingPathComponent("codex")
+    try fakeBinary(fake)
+    let p = Process()
+    p.executableURL = fake
+    p.arguments = ["-c", "/bin/sleep 5; true"]   // `; true` keeps bash from exec-ing sleep in place
+    try p.run()
+    defer { p.terminate() }
+    var child: Int32 = 0
+    for _ in 0..<50 where child == 0 {
+      child = ProcessLookup.allPids().first { ProcessLookup.parentPid(of: $0) == p.processIdentifier } ?? 0
+      if child == 0 { usleep(20_000) }
+    }
+    guard child > 0 else { throw XCTSkip("child didn't start") }
+    let c = ProcessLookup.describe(child)
+    XCTAssertEqual(c.agent, "codex")
+    XCTAssertEqual(c.agentPid, p.processIdentifier)
+    XCTAssertFalse(c.agentVerified)
+    XCTAssertEqual(c.friendlyName, "codex (unverified)")
+  }
+
+  func testT3CodeIsASessionHostOnlyByItsBundlePath() {
+    XCTAssertTrue(ProcessLookup.isSessionHost(path: "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"))
+    XCTAssertTrue(ProcessLookup.isSessionHost(path: "/Users/x/Applications/T3 Code.app/Contents/MacOS/T3 Code"))
+    XCTAssertFalse(ProcessLookup.isSessionHost(path: "/Applications/T3 Code (Beta).app/Contents/Frameworks/T3 Code (Beta) Helper.app/Contents/MacOS/T3 Code (Beta) Helper"))
+    XCTAssertFalse(ProcessLookup.isSessionHost(path: "/Applications/T3 Code (Beta).app/Contents/Resources/resource-monitor/t3-resource-monitor"))
+    XCTAssertFalse(ProcessLookup.isSessionHost(path: "/usr/local/bin/T3 Code"))
+    XCTAssertFalse(ProcessLookup.isSessionHost(path: "/tmp/x/T3 Code"))
+    XCTAssertFalse(ProcessLookup.isSessionHost(path: "/Applications/Cursor.app/Contents/MacOS/Cursor"))
+    XCTAssertFalse(ProcessLookup.isSessionHost(path: ""))
+  }
+
+  func testT3ThreadsShareOneSessionButKeepTheirAgent() {
+    // Two T3 threads: Claude Code (verified) and Pi, each under T3's server, under T3's app (pid 100).
+    var a = ClientProcess(pid: 10, name: "curl", agent: "claude", agentPid: 20, startTime: 1)
+    a.agentStart = 2; a.agentVerified = true; a.hostPid = 100; a.hostStart = 3; a.rootPid = 11; a.rootStart = 4
+    var b = ClientProcess(pid: 30, name: "node", agent: "pi", agentPid: 40, startTime: 5)
+    b.agentStart = 6; b.hostPid = 100; b.hostStart = 3; b.rootPid = 31; b.rootStart = 7
+    XCTAssertEqual(a.sessionKey, b.sessionKey)
+    XCTAssertEqual(a.sessionKey, "100|3")
+    // Trust and naming still follow the nearest agent.
+    XCTAssertEqual(a.friendlyName, "Claude Code")
+    XCTAssertTrue(TrustRule.allows(a, trusted: ["Claude Code"]))
+    XCTAssertEqual(b.friendlyName, "pi (unverified)")
+    XCTAssertFalse(TrustRule.allows(b, trusted: ["Claude Code", "Cursor", "Codex"]))
+    // A T3 that quit and started again (new start time) is a new session.
+    var c = a; c.hostStart = 9
+    XCTAssertNotEqual(a.sessionKey, c.sessionKey)
+    // Without a host, each agent is its own session, as before.
+    var d = a; d.hostPid = nil
+    XCTAssertEqual(d.sessionKey, "20|2")
+  }
+
+  /// Copies /bin/bash to `path` (ad hoc signed: a copied system binary is killed at launch otherwise).
+  func fakeBinary(_ path: URL) throws {
+    try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(atPath: "/bin/bash", toPath: path.path)
+    let sign = Process()
+    sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    sign.arguments = ["-s", "-", "-f", path.path]
+    sign.standardError = FileHandle.nullDevice
+    try sign.run(); sign.waitUntilExit()
+  }
+
+  func testRealT3TreeGroupsThreadsAndAFakeOutsideABundleDoesNot() throws {
+    // T3 Code.app/Contents/MacOS/T3 Code → two `claude` → sleep, like T3's app → server → agents → commands.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kd-t3-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let t3 = dir.appendingPathComponent("T3 Code.app/Contents/MacOS/T3 Code")
+    let claude = dir.appendingPathComponent("bin/claude")
+    let loose = dir.appendingPathComponent("loose/T3 Code")
+    try fakeBinary(t3); try fakeBinary(claude); try fakeBinary(loose)
+    let tag = String(UInt32.random(in: 100_000...999_999))
+    func run(_ exe: URL, _ script: String) throws -> Process {
+      let p = Process(); p.executableURL = exe; p.arguments = ["-c", script]; try p.run(); return p
+    }
+    let host = try run(t3, "'\(claude.path)' -c '/bin/sleep 30.\(tag)1; true' & '\(claude.path)' -c '/bin/sleep 30.\(tag)2; true' & wait")
+    let alone = try run(loose, "/bin/sleep 30.\(tag)3; true")
+    defer { host.terminate(); alone.terminate(); for n in 1...3 { _ = try? run(URL(fileURLWithPath: "/usr/bin/pkill"), "-f 30.\(tag)\(n)") } }
+    func sleeper(_ n: Int) -> Int32? {
+      for _ in 0..<100 {
+        if let pid = ProcessLookup.allPids().first(where: { ProcessLookup.arguments(of: $0).last == "30.\(tag)\(n)" }) { return pid }
+        usleep(20_000)
+      }
+      return nil
+    }
+    guard let s1 = sleeper(1), let s2 = sleeper(2), let s3 = sleeper(3) else { throw XCTSkip("children didn't start") }
+    let c1 = ProcessLookup.describe(s1), c2 = ProcessLookup.describe(s2), c3 = ProcessLookup.describe(s3)
+    XCTAssertEqual(c1.hostPid, host.processIdentifier)
+    XCTAssertEqual(c1.sessionKey, c2.sessionKey)
+    XCTAssertEqual(c1.agent, "claude"); XCTAssertEqual(c2.agent, "claude")
+    XCTAssertNotEqual(c1.agentPid, c2.agentPid)
+    XCTAssertFalse(c1.agentVerified)   // a copied bash named claude isn't Anthropic's
+    XCTAssertNil(c3.hostPid)
+    XCTAssertNotEqual(c3.sessionKey, c1.sessionKey)
   }
 
   func testPiProcessDetection() {
