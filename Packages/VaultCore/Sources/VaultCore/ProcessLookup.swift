@@ -10,6 +10,11 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
   public var agentPid: Int32?
   /// Start time of the agent ancestor, so a recycled pid is not mistaken for the same agent.
   public var agentStart: UInt64 = 0
+  /// An app that runs several agents and outlives them (T3 Code), when one started the caller: its pid and start.
+  /// It only widens the session (one approval covers all its threads until it quits). It is never trusted and
+  /// never named: `agent` and `agentVerified` still come from the nearest agent.
+  public var hostPid: Int32?
+  public var hostStart: UInt64 = 0
   /// Process start time, so a recycled pid is not mistaken for the same process.
   public var startTime: UInt64
   /// Full path of the calling executable.
@@ -41,8 +46,10 @@ public struct ClientProcess: Equatable, Hashable, Sendable {
     return "\(pid)|\(startTime)"
   }
 
-  /// The process whose lifetime an approval follows: the AI tool, else the Unix session leader, else nil (the caller itself).
+  /// The process whose lifetime an approval follows: the app hosting the AI tool (T3 Code), else the AI tool, else the
+  /// Unix session leader, else nil (the caller itself).
   public var sessionProcess: (pid: Int32, start: UInt64)? {
+    if let h = hostPid, h > 0, hostStart > 0 { return (h, hostStart) }
     if let a = agentPid, a > 0, agentStart > 0 { return (a, agentStart) }
     if rootPid > 0 { return (rootPid, rootStart) }
     return nil
@@ -125,7 +132,10 @@ public enum ProcessLookup {
     p.path = path(of: pid)
     p.cwd = cwd(of: pid)
     var cur = pid
-    for _ in 0..<12 {
+    for _ in 0..<16 {
+      let exe = path(of: cur)
+      // The outermost session host wins: T3 Code's app rather than its server, so the session lasts until T3 quits.
+      if isSessionHost(path: exe) { p.hostPid = cur; p.hostStart = startTime(of: cur) }
       let n = name(of: cur).lowercased()
       if p.agent == nil, agentNames.contains(where: { n == $0 || n.hasPrefix($0 + "-") || n.hasPrefix($0 + ".") }) { p.agent = name(of: cur); p.agentPid = cur; p.agentStart = startTime(of: cur) }
       // Claude Code's native installer names its binary after the version (…/claude/versions/2.1.319).
@@ -148,6 +158,7 @@ public enum ProcessLookup {
       if let owner = served.owner {
         let o = describe(owner)
         p.agent = o.agent; p.agentPid = o.agentPid; p.agentStart = o.agentStart; p.agentVerified = o.agentVerified
+        if p.hostPid == nil { p.hostPid = o.hostPid; p.hostStart = o.hostStart }
         if p.agent == nil { p.name = o.name }
       } else if let command = served.command {
         p.name = command
@@ -160,6 +171,22 @@ public enum ProcessLookup {
       p.rootPid = sid; p.rootStart = startTime(of: sid); p.rootPath = path(of: sid)
     }
     return p
+  }
+
+  /// True for T3 Code's own executable: …/T3 Code….app/Contents/MacOS/T3 Code…, which is both the desktop app and
+  /// (with ELECTRON_RUN_AS_NODE=1) its server that starts each thread's agent (Claude Code, Codex, Pi…). Without
+  /// this, each T3 thread's agent would be its own session and ask again. Its helper apps (inside Contents/Frameworks)
+  /// never start agents and don't count.
+  ///
+  /// Matched by path, not signature, on purpose: being a session host gives nothing but a session of its own. A
+  /// program that copies this layout only groups its own children, which it started anyway; it can't join the real
+  /// T3's session (that needs the real T3's pid and start time) and it never makes an agent verified or trusted.
+  public static func isSessionHost(path: String) -> Bool {
+    let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+    guard parts.count >= 4, !path.contains("/Contents/Frameworks/") else { return false }
+    let exe = parts[parts.count - 1], macOS = parts[parts.count - 2], contents = parts[parts.count - 3], bundle = parts[parts.count - 4]
+    return macOS == "MacOS" && contents == "Contents" && bundle.hasSuffix(".app")
+      && bundle.hasPrefix("T3 Code") && exe.hasPrefix("T3 Code")
   }
 
   /// Identifies Pi when run directly or under node/bun, without substring-matching "pi" against unrelated names like pip.
