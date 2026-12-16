@@ -42,6 +42,11 @@ struct SettingsView: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(Theme.fill))
           }
         }
+        if model.askMode != .everyTime {
+          Toggle("Startup keys too", isOn: Binding(get: { model.startupKeysFollow }, set: { v in Task { await model.setStartupKeysFollow(v) } }))
+            .toggleStyle(.checkbox)
+            .help("Off: keys a program reads as it starts (used with kd) ask for Touch ID on every command. On: they follow this setting like your other keys.")
+        }
         if let askError { Text(askError).font(.system(size: 12)).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true) }
       }
       PhoneSettingsSection()
