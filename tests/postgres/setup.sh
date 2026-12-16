@@ -6,7 +6,14 @@ export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
 PG=/opt/homebrew/opt/postgresql@17/bin
 D=$1; rm -rf $D; mkdir -p $D
 $PG/initdb -D $D/data -U postgres --auth=trust >/dev/null
-openssl req -new -x509 -days 2 -nodes -subj "/CN=localhost" -keyout $D/data/server.key -out $D/data/server.crt >/dev/null 2>&1
+# A throwaway CA ($D/ca.crt, for sslrootcert) and a server certificate for the name localhost only (not 127.0.0.1),
+# so verify-full can be checked both ways.
+openssl req -new -x509 -days 2 -nodes -subj "/CN=keydillo test CA" -keyout $D/ca.key -out $D/ca.crt \
+  -addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign" >/dev/null 2>&1
+openssl req -new -nodes -subj "/CN=localhost" -keyout $D/data/server.key -out $D/server.csr >/dev/null 2>&1
+printf "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:false\n" > $D/server.ext
+openssl x509 -req -in $D/server.csr -CA $D/ca.crt -CAkey $D/ca.key -CAcreateserial -days 2 -extfile $D/server.ext \
+  -out $D/data/server.crt >/dev/null 2>&1
 chmod 600 $D/data/server.key
 cat >> $D/data/postgresql.conf <<CONF
 port = 15432

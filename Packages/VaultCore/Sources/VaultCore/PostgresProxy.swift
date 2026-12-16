@@ -3,6 +3,8 @@ import Security
 import CryptoKit
 import CommonCrypto
 import Darwin
+import Network
+import os
 
 /// A Postgres connection string, split into the parts the local proxy needs.
 public struct PostgresTarget: Equatable, Sendable {
@@ -98,74 +100,209 @@ final class PlainStream: PGStream {
   func close() { Darwin.close(fd) }
 }
 
-/// TLS to the database. Network.framework can't start TLS on a connection that already exchanged plain bytes
-/// (Postgres's SSLRequest), so this uses Secure Transport on the socket directly.
+/// What the TLS check on the database's certificate requires, from libpq's sslmode.
+enum PGVerify: Equatable {
+  /// require (and prefer/allow): encrypt, don't check the certificate (Supabase and others use their own CA).
+  case none
+  /// verify-ca: the chain must lead to a root this Mac trusts.
+  case chain
+  /// verify-full: the chain, and the certificate must be for the host name.
+  case full
+}
+
+/// TLS to the database on Network.framework, so it negotiates TLS 1.3 (and the system's hybrid post-quantum key
+/// exchange where the server offers it). Postgres starts TLS only after a plain SSLRequest, so the connection's
+/// stack is TLS above `SSLRequestFramer` above TCP: the framer sends SSLRequest, reads the one-byte answer, then
+/// passes everything through and TLS starts its handshake.
+///
+/// The rest of the proxy reads and writes a file descriptor with poll(), so the TLS connection is bridged to one end
+/// of a socket pair: `fd` behaves like the plain socket would, with the decrypted bytes.
 final class TLSStream: PGStream {
   let fd: Int32
-  var ctx: SSLContext
-  var fdBox: UnsafeMutablePointer<Int32>
+  private let peer: Int32
+  private let conn: NWConnection
+  private let queue: DispatchQueue
+  /// The TLS version the handshake settled on (TLS 1.3 is `.TLSv13`).
+  let version: tls_protocol_version_t?
 
-  init?(fd: Int32, host: String, verify: Bool) {
-    self.fd = fd
-    guard let c = SSLCreateContext(nil, .clientSide, .streamType) else { return nil }
-    ctx = c
-    fdBox = UnsafeMutablePointer<Int32>.allocate(capacity: 1); fdBox.pointee = fd
-    SSLSetIOFuncs(ctx, { conn, data, len in
-      let fd = conn.assumingMemoryBound(to: Int32.self).pointee
-      let want = len.pointee
-      var got = 0
-      while got < want {
-        let n = Darwin.read(fd, data.advanced(by: got), want - got)
-        if n > 0 { got += n; continue }
-        len.pointee = got
-        return n == 0 ? errSSLClosedGraceful : errSecIO
+  enum Failure: Error, Equatable {
+    /// The server answered SSLRequest with 'N': it doesn't do TLS.
+    case refused
+    case failed(String)
+  }
+
+  private init(fd: Int32, peer: Int32, conn: NWConnection, queue: DispatchQueue) {
+    self.fd = fd; self.peer = peer; self.conn = conn; self.queue = queue
+    let meta = conn.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata
+    version = meta.map { sec_protocol_metadata_get_negotiated_tls_protocol_version($0.securityProtocolMetadata) }
+  }
+
+  /// Connects to the database, sends SSLRequest and does the TLS handshake. Blocks the calling thread (the proxy
+  /// gives each client its own thread) for at most `timeout` seconds.
+  /// `roots`: with verify-ca/verify-full, the only roots to trust (libpq's sslrootcert); nil uses the system's.
+  static func connect(host: String, port: Int, verify: PGVerify, roots: [SecCertificate]? = nil,
+                      timeout: TimeInterval = 15) -> Result<TLSStream, Failure> {
+    let tls = NWProtocolTLS.Options()
+    let sec = tls.securityProtocolOptions
+    let queue = DispatchQueue(label: "keydillo.pg.tls")
+    sec_protocol_options_set_verify_block(sec, { _, trust, complete in
+      guard verify != .none else { return complete(true) }
+      let t = sec_trust_copy_ref(trust).takeRetainedValue()
+      // verify-ca checks the chain only (like libpq); verify-full also checks the name.
+      SecTrustSetPolicies(t, SecPolicyCreateSSL(true, verify == .full ? host as CFString : nil))
+      if let roots { SecTrustSetAnchorCertificates(t, roots as CFArray); SecTrustSetAnchorCertificatesOnly(t, true) }
+      complete(SecTrustEvaluateWithError(t, nil))
+    }, queue)
+    let framer = NWProtocolFramer.Options(definition: SSLRequestFramer.definition)
+    let params = NWParameters(tls: nil, tcp: {
+      let o = NWProtocolTCP.Options(); o.connectionTimeout = Int(timeout); o.noDelay = true; return o
+    }())
+    // Top to bottom: TLS, then the framer, then TCP.
+    params.defaultProtocolStack.applicationProtocols = [tls, framer]
+    guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return .failure(.failed("bad port")) }
+    let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+
+    let done = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var outcome: Result<Void, Failure>?
+    conn.stateUpdateHandler = { state in
+      guard outcome == nil else { return }
+      switch state {
+      case .ready: outcome = .success(())
+      case .failed(let e), .waiting(let e):
+        outcome = .failure(e == SSLRequestFramer.refusal ? .refused : .failed("\(e)"))
+      case .cancelled: outcome = .failure(.failed("cancelled"))
+      default: return
       }
-      return noErr
-    }, { conn, data, len in
-      let fd = conn.assumingMemoryBound(to: Int32.self).pointee
-      let want = len.pointee
-      var sent = 0
-      while sent < want {
-        let n = Darwin.write(fd, data.advanced(by: sent), want - sent)
-        if n > 0 { sent += n; continue }
-        len.pointee = sent
-        return errSecIO
-      }
-      return noErr
-    })
-    SSLSetConnection(ctx, fdBox)
-    SSLSetPeerDomainName(ctx, host, host.utf8.count)
-    // Like libpq: "require" encrypts without checking the certificate (Supabase and others use their own CA);
-    // "verify-ca" / "verify-full" check it against the system's trusted roots.
-    SSLSetSessionOption(ctx, .breakOnServerAuth, true)
-    var status = SSLHandshake(ctx)
-    while status == errSSLPeerAuthCompleted || status == errSSLWouldBlock {
-      if status == errSSLPeerAuthCompleted && verify {
-        var trust: SecTrust?
-        SSLCopyPeerTrust(ctx, &trust)
-        guard let t = trust else { return nil }
-        SecTrustSetPolicies(t, SecPolicyCreateSSL(true, host as CFString))
-        guard SecTrustEvaluateWithError(t, nil) else { return nil }
-      }
-      status = SSLHandshake(ctx)
+      done.signal()
     }
-    guard status == noErr else { return nil }
+    conn.start(queue: queue)
+    if done.wait(timeout: .now() + timeout) == .timedOut {
+      queue.sync { if outcome == nil { outcome = .failure(.failed("timed out")) } }
+    }
+    let result = queue.sync { outcome ?? .failure(.failed("timed out")) }
+    guard case .success = result else {
+      conn.stateUpdateHandler = nil
+      conn.cancel()
+      if case .failure(let f) = result { return .failure(f) }
+      return .failure(.failed("unknown"))
+    }
+
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { conn.cancel(); return .failure(.failed("socketpair")) }
+    var nosig: Int32 = 1
+    var size: Int32 = 256 * 1024
+    for f in pair {
+      setsockopt(f, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+      setsockopt(f, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+      setsockopt(f, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+    }
+    let stream = TLSStream(fd: pair[0], peer: pair[1], conn: conn, queue: queue)
+    conn.stateUpdateHandler = { [peer = pair[1]] state in
+      if case .failed = state { shutdown(peer, SHUT_RDWR) }
+    }
+    stream.bridge()
+    return .success(stream)
+  }
+
+  /// Database → socket pair: each receive is written to `peer` before asking for more (so a slow client slows the
+  /// database down instead of buffering without limit). The write runs on its own queue, never the connection's,
+  /// so a full socket pair can't hold up send completions for the other direction. Socket pair → database: a thread
+  /// reads `peer` and sends, waiting for each send to finish.
+  private func bridge() {
+    let peer = self.peer, conn = self.conn
+    let closer = PeerCloser(peer)
+    let writer = DispatchQueue(label: "keydillo.pg.tls.write")
+    func receive() {
+      conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
+        writer.async {
+          if let data, !data.isEmpty, !PostgresProxy.writeAll(peer, data) { conn.cancel(); closer.done(); return }
+          if complete || error != nil { shutdown(peer, SHUT_WR); closer.done(); return }
+          receive()
+        }
+      }
+    }
+    receive()
+    Thread.detachNewThread {
+      var buf = [UInt8](repeating: 0, count: 65536)
+      let sent = DispatchSemaphore(value: 0)
+      while true {
+        let n = Darwin.read(peer, &buf, buf.count)
+        if n <= 0 { break }
+        nonisolated(unsafe) var ok = true
+        conn.send(content: Data(buf[0..<n]), completion: .contentProcessed { e in ok = e == nil; sent.signal() })
+        sent.wait()
+        if !ok { break }
+      }
+      conn.cancel()
+      closer.done()
+    }
   }
 
   func read(_ max: Int) -> Data? {
     var buf = [UInt8](repeating: 0, count: max)
-    var n = 0
-    let s = SSLRead(ctx, &buf, max, &n)
-    if n > 0 { return Data(buf[0..<n]) }
-    return s == noErr || s == errSSLWouldBlock ? Data() : nil
+    let n = Darwin.read(fd, &buf, max)
+    return n > 0 ? Data(buf[0..<n]) : nil
   }
-  func write(_ d: Data) -> Bool {
-    var sent = 0
-    let s = d.withUnsafeBytes { SSLWrite(ctx, $0.baseAddress, d.count, &sent) }
-    return s == noErr && sent == d.count
+  func write(_ d: Data) -> Bool { PostgresProxy.writeAll(fd, d) }
+  var buffered: Int { 0 }
+  /// Closing our end makes the bridge thread's read return 0, which cancels the TLS connection.
+  func close() { Darwin.close(fd) }
+}
+
+/// Closes the bridge's end of the socket pair once both directions have finished.
+private final class PeerCloser: @unchecked Sendable {
+  let fd: Int32
+  var left = 2
+  let lock = NSLock()
+  init(_ fd: Int32) { self.fd = fd }
+  func done() {
+    lock.lock(); left -= 1; let last = left == 0; lock.unlock()
+    if last { Darwin.close(fd) }
   }
-  var buffered: Int { var n = 0; SSLGetBufferedReadSize(ctx, &n); return n }
-  func close() { SSLClose(ctx); Darwin.close(fd); fdBox.deallocate() }
+}
+
+/// Postgres's SSLRequest, as a Network.framework protocol below TLS: sends it when the connection opens, reads the
+/// server's one-byte answer, and on 'S' passes all bytes through so TLS can start. On 'N' the connection fails with
+/// `refusal`.
+final class SSLRequestFramer: NWProtocolFramerImplementation {
+  static let definition = NWProtocolFramer.Definition(implementation: SSLRequestFramer.self)
+  static let label = "PostgresSSLRequest"
+  /// The error a connection fails with when the server doesn't do TLS.
+  static let refusal = NWError.posix(.ENOPROTOOPT)
+  static let request: Data = { var d = PostgresProxy.int32(8); d.append(PostgresProxy.int32(80877103)); return d }()
+
+  required init(framer: NWProtocolFramer.Instance) {}
+
+  func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult {
+    framer.writeOutput(data: Self.request)
+    return .willMarkReady
+  }
+
+  func handleInput(framer: NWProtocolFramer.Instance) -> Int {
+    var answer: UInt8?
+    _ = framer.parseInput(minimumIncompleteLength: 1, maximumLength: 1) { buf, _ in
+      guard let buf, buf.count >= 1 else { return 0 }
+      answer = buf[0]
+      return 1
+    }
+    guard let answer else { return 1 }
+    if answer == UInt8(ascii: "S") {
+      framer.passThroughOutput()
+      framer.passThroughInput()
+      framer.markReady()
+    } else {
+      framer.markFailed(error: Self.refusal)
+    }
+    return 0
+  }
+
+  func handleOutput(framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int, isComplete: Bool) {
+    try? framer.writeOutputNoCopy(length: messageLength)
+  }
+
+  func wakeup(framer: NWProtocolFramer.Instance) {}
+  func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+  func cleanup(framer: NWProtocolFramer.Instance) {}
 }
 
 /// A local Postgres endpoint for database keys. Programs connect to 127.0.0.1 with the key's name as the user and
@@ -297,7 +434,50 @@ public final class PostgresProxy: @unchecked Sendable {
     }
   }
 
+  /// The connection to the real database, by sslmode (as libpq): disable is plain; allow and prefer use TLS when the
+  /// server offers it, else plain; require, verify-ca and verify-full need TLS.
   func connectUpstream(_ t: PostgresTarget) -> PGStream? {
+    let mode = t.sslmode.lowercased()
+    if mode == "disable" { return connectPlain(t) }
+    let verify: PGVerify = mode == "verify-full" ? .full : mode == "verify-ca" ? .chain : .none
+    var roots: [SecCertificate]?
+    // sslrootcert (a PEM file) replaces the system's roots, as in libpq. Keys that name one stay launch-time
+    // (`PostgresURL.proxyable`), so today only kd-pgproxy-test (the Postgres test suite) gets here with one.
+    if verify != .none, let path = t.params.first(where: { $0.0.lowercased() == "sslrootcert" })?.1, path != "system" {
+      guard let certs = Self.pemCertificates(path), !certs.isEmpty else { return nil }
+      roots = certs
+    }
+    switch TLSStream.connect(host: t.host, port: t.port, verify: verify, roots: roots) {
+    case .success(let tls):
+      Self.log.debug("upstream TLS to \(t.host, privacy: .public): \(tls.version.map { String(format: "0x%04x", $0.rawValue) } ?? "unknown", privacy: .public)")
+      Self.tlsObserver?(t.host, tls.version)
+      return tls
+    case .failure(.refused):
+      // The server said 'N'. allow/prefer carry on without TLS; that needs a new connection, since this one's stack
+      // has TLS in it. The new one skips SSLRequest, which the server just declined.
+      if ["require", "verify-ca", "verify-full"].contains(mode) { return nil }
+      return connectPlain(t)
+    case .failure:
+      return nil
+    }
+  }
+
+  /// The certificates in a PEM file.
+  static func pemCertificates(_ path: String) -> [SecCertificate]? {
+    guard let text = try? String(contentsOfFile: (path as NSString).expandingTildeInPath, encoding: .utf8) else { return nil }
+    return text.components(separatedBy: "-----BEGIN CERTIFICATE-----").dropFirst().compactMap { part in
+      guard let body = part.components(separatedBy: "-----END CERTIFICATE-----").first,
+            let der = Data(base64Encoded: body, options: .ignoreUnknownCharacters) else { return nil }
+      return SecCertificateCreateWithData(nil, der as CFData)
+    }
+  }
+
+  static let log = Logger(subsystem: "com.studiokillswitch.keydillo", category: "postgres")
+
+  /// Called with each upstream TLS connection's negotiated version (tests and debug logging).
+  nonisolated(unsafe) public static var tlsObserver: ((_ host: String, _ version: tls_protocol_version_t?) -> Void)?
+
+  func connectPlain(_ t: PostgresTarget) -> PGStream? {
     var hints = addrinfo(); hints.ai_socktype = SOCK_STREAM
     var res: UnsafeMutablePointer<addrinfo>?
     guard getaddrinfo(t.host, String(t.port), &hints, &res) == 0, let first = res else { return nil }
@@ -317,15 +497,6 @@ public final class PostgresProxy: @unchecked Sendable {
     guard fd >= 0 else { return nil }
     var nosig: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
-    let mode = t.sslmode.lowercased()
-    if mode == "disable" { return PlainStream(fd) }
-    var req = Self.int32(8); req.append(Self.int32(80877103))
-    guard Self.writeAll(fd, req), let answer = Self.readExact(fd, 1) else { Darwin.close(fd); return nil }
-    if answer.first == UInt8(ascii: "S") {
-      guard let tls = TLSStream(fd: fd, host: t.host, verify: mode == "verify-ca" || mode == "verify-full") else { Darwin.close(fd); return nil }
-      return tls
-    }
-    if ["require", "verify-ca", "verify-full"].contains(mode) { Darwin.close(fd); return nil }
     return PlainStream(fd)
   }
 

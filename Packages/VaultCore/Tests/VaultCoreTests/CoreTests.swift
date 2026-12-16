@@ -580,6 +580,57 @@ final class DevValueTests: XCTestCase {
 }
 
 final class PostgresProxyTests: XCTestCase {
+  /// A one-connection fake server on 127.0.0.1: reads the 8-byte SSLRequest, answers `reply`, then closes.
+  func fakeServer(reply: String) -> (port: UInt16, got: () -> Data) {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    var addr = sockaddr_in(); addr.sin_family = sa_family_t(AF_INET); addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    Darwin.listen(fd, 1)
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+    let box = DataBox()
+    Thread.detachNewThread {
+      let c = accept(fd, nil, nil)
+      box.data = PostgresProxy.readExact(c, 8) ?? Data()
+      _ = PostgresProxy.writeAll(c, Data(reply.utf8))
+      usleep(200_000)
+      close(c); close(fd)
+      box.done.signal()
+    }
+    return (UInt16(bigEndian: addr.sin_port), { box.done.wait(); return box.data })
+  }
+  final class DataBox: @unchecked Sendable { var data = Data(); let done = DispatchSemaphore(value: 0) }
+
+  func testSSLRequestRefusedIsReportedSoPreferCanFallBack() {
+    let s = fakeServer(reply: "N")
+    let r = TLSStream.connect(host: "127.0.0.1", port: Int(s.port), verify: .none, timeout: 5)
+    guard case .failure(let f) = r else { return XCTFail("connected") }
+    XCTAssertEqual(f, .refused)
+    XCTAssertEqual(s.got(), Data([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]))   // length 8, code 80877103
+  }
+
+  func testNoTLSAfterYesFailsInsteadOfHanging() {
+    let s = fakeServer(reply: "S")   // says yes, then closes without a handshake
+    let start = Date()
+    let r = TLSStream.connect(host: "127.0.0.1", port: Int(s.port), verify: .none, timeout: 5)
+    guard case .failure(let f) = r else { return XCTFail("connected") }
+    XCTAssertNotEqual(f, .refused)
+    XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    _ = s.got()
+  }
+
+  func testUpstreamSSLModes() {
+    // A closed port: every mode that tries TLS fails cleanly (nil), as before.
+    let proxy = PostgresProxy(port: 0) { _, _, _ in .failure(PostgresProxy.Refusal("")) }
+    for mode in ["require", "verify-ca", "verify-full", "prefer"] {
+      XCTAssertNil(proxy.connectUpstream(PostgresURL.parse("postgresql://u:p@127.0.0.1:1/db?sslmode=\(mode)")!), mode)
+    }
+    // require doesn't fall back to plain when the server says 'N' (prefer's fallback is in tests/postgres/run.sh).
+    let n1 = fakeServer(reply: "N")
+    XCTAssertTrue(proxy.connectUpstream(PostgresURL.parse("postgresql://u:p@127.0.0.1:\(n1.port)/db?sslmode=require")!) == nil)
+    _ = n1.got()
+  }
+
   func testLocalURLKeepsDatabaseAndProgramOptionsButNoSecrets() {
     let t = PostgresURL.parse("postgresql://postgres.abcd:FAKEpass%21@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require&connection_limit=1")!
     XCTAssertEqual(t.host, "aws-0-us-east-1.pooler.supabase.com"); XCTAssertEqual(t.port, 6543)
